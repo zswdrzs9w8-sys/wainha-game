@@ -1,6 +1,7 @@
 "use client";
 /* eslint-disable @typescript-eslint/no-explicit-any, react-hooks/set-state-in-effect, @next/next/no-img-element */
 
+import { countries, countryLabelLayer } from "../lib/country-label-layer";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import * as THREE from "three";
@@ -159,15 +160,21 @@ const MODE_GUIDES: Record<
   },
 };
 
-async function request(action: string, data: any = {}) {
+type JoinedRoom = { token: string; state: State };
+async function request(action: "create" | "join", data?: Record<string, unknown>): Promise<JoinedRoom>;
+async function request(action: string, data?: Record<string, unknown>): Promise<State>;
+async function request(action: string, data: Record<string, unknown> = {}) {
   const r = await fetch("/api/game", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ action, ...data }),
   });
-  const j = await r.json();
-  if (!r.ok) throw new Error(j.error || "تعذر الاتصال");
-  return j;
+  const response = await r.json();
+  if (!r.ok) {
+    const details = response as { error?: string } | null;
+    throw new Error(details?.error || "تعذر الاتصال");
+  }
+  return response as State | JoinedRoom;
 }
 function globePoint(lat: number, lng: number, radius = 1) {
   const phi = ((90 - lat) * Math.PI) / 180,
@@ -178,16 +185,6 @@ function globePoint(lat: number, lng: number, radius = 1) {
     radius * Math.sin(phi) * Math.sin(theta),
   );
 }
-
-const CONTINENTS = [
-  { name: "آسيا", lat: 38, lng: 88 },
-  { name: "أفريقيا", lat: 7, lng: 20 },
-  { name: "أوروبا", lat: 52, lng: 17 },
-  { name: "أمريكا الشمالية", lat: 42, lng: -105 },
-  { name: "أمريكا الجنوبية", lat: -18, lng: -60 },
-  { name: "أستراليا", lat: -27, lng: 135 },
-  { name: "القارة القطبية", lat: -76, lng: 15 },
-];
 
 function FlatFallback({
   pick,
@@ -202,6 +199,26 @@ function FlatFallback({
   correct?: { lat: number; lng: number; place: string } | null;
   cinematic?: { stage: ResultStage; from?: { lat: number; lng: number } };
 }) {
+  const [zoom, setZoom] = useState(1);
+  const mapRef = useRef<HTMLDivElement>(null);
+  const labelRef = useRef<HTMLCanvasElement>(null);
+  useEffect(() => {
+    const map = mapRef.current;
+    const canvas = labelRef.current;
+    if (!map || !canvas) return;
+    const draw = countryLabelLayer(canvas);
+    const resize = () => {
+      const { clientWidth: width, clientHeight: height } = map;
+      draw(width, height, ({ lat, lng }) => ({
+        x: ((lng + 180) / 360) * width, y: ((90 - lat) / 180) * height,
+      }));
+    };
+    const observer = new ResizeObserver(resize);
+    observer.observe(map);
+    resize();
+    return () => observer.disconnect();
+  }, []);
+
   const pos = (lat: number, lng: number) => ({
     left: `${((lng + 180) / 360) * 100}%`,
     top: `${((90 - lat) / 180) * 100}%`,
@@ -215,18 +232,13 @@ function FlatFallback({
     });
   };
   return (
-    <div className="fallback-map" onClick={click}>
+    <><div className="flat-map-scroll">
+    <div ref={mapRef} className="fallback-map" style={{width: `${zoom * 100}%`, height: `${zoom * 100}%`}} onClick={click}>
       <img
         src="/assets/terrain-political-world.png?v=3"
         alt="خريطة تضاريس واضحة للعالم مع حدود الدول"
       />
-      <div className="flat-continent-labels" aria-hidden="true">
-        {CONTINENTS.map((continent) => (
-          <span key={continent.name} style={pos(continent.lat, continent.lng)}>
-            {continent.name}
-          </span>
-        ))}
-      </div>
+      <canvas ref={labelRef} className="country-label-layer" aria-hidden="true" />
       <svg viewBox="0 0 1000 500" preserveAspectRatio="none">
         {correct &&
           pins.map((p) => (
@@ -277,6 +289,11 @@ function FlatFallback({
         />
       )}
     </div>
+    </div>
+    <div className="flat-zoom" aria-label="تكبير الخريطة">
+      <button type="button" aria-label="تكبير" disabled={zoom >= 8} onClick={() => setZoom(zoom * 2)}>+</button>
+      <button type="button" aria-label="تصغير" disabled={zoom <= 1} onClick={() => setZoom(zoom / 2)}>−</button>
+    </div></>
   );
 }
 
@@ -298,6 +315,7 @@ function GeoMap({
     cinematicFromLng = cinematic?.from?.lng,
     correctLat = correct?.lat,
     correctLng = correct?.lng;
+  const labelCanvas = useRef<HTMLCanvasElement>(null);
   const el = useRef<HTMLDivElement>(null),
     globe = useRef<any>(null),
     centeredFor = useRef(""),
@@ -320,7 +338,7 @@ function GeoMap({
       camera = new THREE.PerspectiveCamera(
         38,
         host.clientWidth / host.clientHeight,
-        0.1,
+        0.03,
         100,
       ),
       renderer = new THREE.WebGLRenderer({
@@ -341,7 +359,7 @@ function GeoMap({
     controls.enablePan = false;
     controls.enableDamping = true;
     controls.dampingFactor = 0.06;
-    controls.minDistance = 1.6;
+    controls.minDistance = 1.085;
     controls.maxDistance = 4;
     controls.rotateSpeed = 0.55;
     controls.zoomSpeed = 0.8;
@@ -391,44 +409,28 @@ function GeoMap({
       }),
     );
     scene.add(atmosphere);
-    const continentGroup = new THREE.Group();
-    const addContinentLabel = (name: string, lat: number, lng: number) => {
-      const canvas = document.createElement("canvas");
-      canvas.width = 512;
-      canvas.height = 128;
-      const ctx = canvas.getContext("2d")!;
-      ctx.fillStyle = "rgba(2, 12, 20, .78)";
-      ctx.strokeStyle = "rgba(130, 224, 255, .72)";
-      ctx.lineWidth = 5;
-      ctx.beginPath();
-      ctx.roundRect(8, 14, 496, 100, 28);
-      ctx.fill();
-      ctx.stroke();
-      ctx.direction = "rtl";
-      ctx.textAlign = "center";
-      ctx.textBaseline = "middle";
-      ctx.font = "700 42px Arial";
-      ctx.fillStyle = "#e5f8ff";
-      ctx.shadowColor = "#25bdeb";
-      ctx.shadowBlur = 14;
-      ctx.fillText(name, 256, 65);
-      const labelTexture = new THREE.CanvasTexture(canvas);
-      labelTexture.colorSpace = THREE.SRGBColorSpace;
-      const material = new THREE.SpriteMaterial({
-        map: labelTexture,
-        transparent: true,
-        depthTest: true,
-        depthWrite: false,
-      });
-      const sprite = new THREE.Sprite(material);
-      sprite.position.copy(globePoint(lat, lng, 1.045));
-      sprite.scale.set(name.length > 8 ? 0.44 : 0.32, 0.1, 1);
-      continentGroup.add(sprite);
+    const drawLabels = labelCanvas.current ? countryLabelLayer(labelCanvas.current) : null;
+    const anchors = countries.map(({ lat, lng }) => globePoint(lat, lng));
+    const projected = new THREE.Vector3();
+    const facing = new THREE.Vector3();
+    const lastCamera = new THREE.Vector3(Infinity, 0, 0);
+    const refreshLabels = () => {
+      const range = camera.position.length();
+      facing.copy(camera.position).normalize();
+      camera.updateMatrixWorld();
+      drawLabels?.(host.clientWidth, host.clientHeight, (_, index) => {
+        const anchor = anchors[index];
+        const alignment = anchor.dot(facing);
+        if (alignment <= 1 / range + .012) return null;
+        projected.copy(anchor).multiplyScalar(1.001).project(camera);
+        return {
+          x: (projected.x + 1) * host.clientWidth / 2,
+          y: (1 - projected.y) * host.clientHeight / 2,
+          priority: 1 - alignment,
+        };
+      }, 2.75 / range);
+      lastCamera.copy(camera.position);
     };
-    CONTINENTS.forEach((continent) =>
-      addContinentLabel(continent.name, continent.lat, continent.lng),
-    );
-    scene.add(continentGroup);
     const starPositions = [];
     for (let i = 0; i < 900; i++) {
       const v = new THREE.Vector3()
@@ -504,6 +506,7 @@ function GeoMap({
       camera.aspect = host.clientWidth / host.clientHeight;
       camera.updateProjectionMatrix();
       renderer.setSize(host.clientWidth, host.clientHeight);
+      refreshLabels();
     };
     const observer = new ResizeObserver(resize);
     observer.observe(host);
@@ -539,6 +542,7 @@ function GeoMap({
         );
       });
       controls.update();
+      if (!lastCamera.equals(camera.position)) refreshLabels();
       stars.rotation.y += 0.00008;
       renderer.render(scene, camera);
     };
@@ -564,10 +568,6 @@ function GeoMap({
       (earth.material as THREE.Material).dispose();
       atmosphere.geometry.dispose();
       (atmosphere.material as THREE.Material).dispose();
-      continentGroup.traverse((item: any) => {
-        item.material?.map?.dispose?.();
-        item.material?.dispose?.();
-      });
       starGeo.dispose();
       (stars.material as THREE.Material).dispose();
       renderer.dispose();
@@ -760,6 +760,7 @@ function GeoMap({
   ]);
   return (
     <div className="geo-map globe-map" ref={el}>
+      {!fallback && <canvas ref={labelCanvas} className="country-label-layer" aria-hidden="true" />}
       {fallback && (
         <FlatFallback
           pick={pick}
@@ -774,8 +775,8 @@ function GeoMap({
         {correct
           ? "حرّك الكرة وشاهد مواقع الجميع · قرّب بإصبعين"
           : fallback
-            ? "اضغط على الخريطة لتحديد موقعك"
-            : "اسحب لتدوير الأرض · قرّب بإصبعين · اضغط لتحديد موقعك"}
+            ? "قرّب بأزرار التكبير لقراءة أسماء الدول · اضغط لتحديد موقعك"
+            : "اسحب لتدوير الأرض · قرّب لقراءة الأسماء · اضغط لتحديد موقعك"}
       </div>
       <div className={`map-loading ${ready ? "hidden" : ""}`}>
         جارٍ رسم حدود الدول…
@@ -1135,6 +1136,7 @@ export default function GameClient() {
       setScreen("game");
     });
   const leave = () => {
+    if (state?.phase !== "finished" && !window.confirm("ترجع إلى القائمة الرئيسية وتترك هذه الغرفة؟")) return;
     localStorage.removeItem("wainha-session");
     setSession(null);
     setState(null);
@@ -1173,6 +1175,7 @@ export default function GameClient() {
       </div>
       <header className="home-nav">
         <Logo />
+        <a className="text-btn jamah-link" href="https://jamah-games.hakeem33.chatgpt.site/">العودة إلى جَمْعَه</a>
         <button className="text-btn" onClick={() => setScreen("how")}>
           <span>◌</span> كيف تلعب؟
         </button>
@@ -1587,9 +1590,7 @@ function Game({
       <main className="game-shell lobby">
         <header>
           <Logo />
-          <button className="text-btn" onClick={leave}>
-            خروج
-          </button>
+          <button type="button" className="text-btn game-menu-button" onClick={leave}>القائمة الرئيسية</button>
         </header>
         {state.playType === "individual" ? (
           <section className="lobby-grid">
@@ -1699,6 +1700,7 @@ function Game({
         <main className="game-shell round-screen team-control">
           <header>
             <Logo />
+          <button type="button" className="text-btn game-menu-button" onClick={leave}>القائمة الرئيسية</button>
             <div className="round-meta">
               <span>
                 الجولة <b>{state.round}</b> من {state.rounds}
@@ -1774,6 +1776,7 @@ function Game({
       <main className="game-shell round-screen">
         <header>
           <Logo />
+          <button type="button" className="text-btn game-menu-button" onClick={leave}>القائمة الرئيسية</button>
           <div className="round-meta">
             <span>
               الجولة <b>{state.round}</b> من {state.rounds}
@@ -1862,6 +1865,7 @@ function Game({
       <main className="game-shell final-screen">
         <div className="confetti" />
         <Logo />
+          <button type="button" className="text-btn game-menu-button" onClick={leave}>القائمة الرئيسية</button>
         <span className="eyebrow">انتهت الرحلة حول العالم</span>
         <div className="trophy">🏆</div>
         <h1>
@@ -1899,15 +1903,14 @@ function Game({
             </b>
           </span>
         </div>
-        <button className="secondary" onClick={leave}>
-          العودة للرئيسية
-        </button>
+
       </main>
     );
   return (
     <main className="game-shell results-screen">
       <header>
         <Logo />
+          <button type="button" className="text-btn game-menu-button" onClick={leave}>القائمة الرئيسية</button>
         <div className="round-meta">
           <span>
             تقرير الجولة <b>{state.round}</b>

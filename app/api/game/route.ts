@@ -297,8 +297,10 @@ function maybeFinish(room: Room) {
 
 export async function POST(req: NextRequest) {
   try {
-    const body = await req.json(),
-      action = String(body.action || "");
+    const payload = await req.json();
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) return fail("أرسل بيانات الطلب");
+    const body = payload as Record<string, unknown>;
+    const action = String(body.action || "");
     if (action === "create") {
       const playType: PlayType =
           body.playType === "teams" ? "teams" : "individual",
@@ -394,10 +396,7 @@ export async function POST(req: NextRequest) {
       const name = String(body.name || "")
         .trim()
         .slice(0, 24);
-      if (name.length < 2)
-        return fail(
-          room.playType === "teams" ? "اكتب اسم المجموعة" : "اكتب اسم اللاعب",
-        );
+      if (name.length < 2) return fail("اكتب اسم اللاعب");
       if (room.players.some((p) => p.name === name))
         return fail("الاسم مستخدم في الغرفة");
       if (room.players.length >= 8) return fail("اكتمل عدد المشاركين");
