@@ -1,4 +1,4 @@
-import { env } from "cloudflare:workers";
+import { getDatabase } from "@netlify/database";
 import { NextRequest, NextResponse } from "next/server";
 import {
   CHALLENGES,
@@ -89,24 +89,31 @@ const makeCode = () =>
     (n) => "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"[n % 32],
   ).join("");
 const token = () => crypto.randomUUID();
-const db = () => {
-  if (!env.DB) throw new Error("Database unavailable");
-  return env.DB;
-};
+let database: ReturnType<typeof getDatabase> | undefined;
+const db = () => (database ??= getDatabase());
+class RoomChanged extends Error {}
+
 async function getRoom(roomCode: string) {
-  const row = await db()
-    .prepare("SELECT state FROM rooms WHERE code = ?")
-    .bind(roomCode)
-    .first<{ state: string }>();
-  return row ? (JSON.parse(row.state) as Room) : null;
+  const [row] = await db().sql<{ state: Room; version: string }>`
+    SELECT state, version FROM wainha_rooms WHERE code = ${roomCode}
+  `;
+  return row ?? null;
 }
-async function save(room: Room) {
-  await db()
-    .prepare(
-      "INSERT INTO rooms (code,state,updated_at) VALUES (?,?,?) ON CONFLICT(code) DO UPDATE SET state=excluded.state, updated_at=excluded.updated_at",
-    )
-    .bind(room.code, JSON.stringify(room), Date.now())
-    .run();
+
+async function save(room: Room, version?: string) {
+  const { sql } = db();
+  const state = JSON.stringify(room);
+  const nextVersion = token();
+  const changed = version
+    ? await sql`
+        UPDATE wainha_rooms SET state = ${state}::jsonb, version = ${nextVersion}::uuid, updated_at = now()
+        WHERE code = ${room.code} AND version = ${version}::uuid RETURNING code
+      `
+    : await sql`
+        INSERT INTO wainha_rooms (code, state, version) VALUES (${room.code}, ${state}::jsonb, ${nextVersion}::uuid)
+        ON CONFLICT (code) DO NOTHING RETURNING code
+      `;
+  if (changed.length === 0) throw new RoomChanged();
 }
 function fail(message: string, status = 400) {
   return NextResponse.json({ error: message }, { status });
@@ -299,7 +306,21 @@ export async function POST(req: NextRequest) {
   try {
     const payload = await req.json();
     if (!payload || typeof payload !== "object" || Array.isArray(payload)) return fail("أرسل بيانات الطلب");
-    const body = payload as Record<string, unknown>;
+    for (let attempt = 0; attempt < 12; attempt++) {
+      try {
+        return await handleAction(payload as Record<string, unknown>);
+      } catch (error) {
+        if (!(error instanceof RoomChanged)) throw error;
+      }
+    }
+    return fail("تغيّرت حالة الغرفة، حاول مرة أخرى", 409);
+  } catch (error) {
+    console.error(error);
+    return fail("حدث خطأ في اللعبة، حاول مرة أخرى", 500);
+  }
+}
+
+async function handleAction(body: Record<string, unknown>) {
     const action = String(body.action || "");
     if (action === "create") {
       const playType: PlayType =
@@ -314,8 +335,7 @@ export async function POST(req: NextRequest) {
         return fail("اختر نوع تحدٍ صحيحًا");
       if (!["easy", "medium", "hard"].includes(difficulty))
         return fail("اختر مستوى اللعبة");
-      let roomCode = makeCode();
-      while (await getRoom(roomCode)) roomCode = makeCode();
+      const roomCode = makeCode();
       const hostToken = token(),
         hostName = String(body.hostName || "")
           .trim()
@@ -384,8 +404,9 @@ export async function POST(req: NextRequest) {
     const roomCode = String(body.code || "")
         .toUpperCase()
         .trim(),
-      room = await getRoom(roomCode);
-    if (!room) return fail("الغرفة غير موجودة", 404);
+      record = await getRoom(roomCode);
+    if (!record) return fail("الغرفة غير موجودة", 404);
+    const { state: room, version } = record;
     const phaseBeforeCheck = room.phase,
       hintCountBeforeCheck = room.hintCount;
     maybeFinish(room);
@@ -409,7 +430,7 @@ export async function POST(req: NextRequest) {
         joinedAt: Date.now(),
       };
       room.players.push(player);
-      await save(room);
+      await save(room, version);
       return NextResponse.json(
         { token: player.token, state: publicView(room, player.token) },
         { status: 201 },
@@ -424,7 +445,7 @@ export async function POST(req: NextRequest) {
         phaseBeforeCheck !== room.phase ||
         hintCountBeforeCheck !== room.hintCount
       )
-        await save(room);
+        await save(room, version);
       return NextResponse.json(publicView(room, auth));
     }
     if (action === "start") {
@@ -500,10 +521,6 @@ export async function POST(req: NextRequest) {
         choose(room);
       }
     } else return fail("إجراء غير معروف", 404);
-    await save(room);
+    await save(room, version);
     return NextResponse.json(publicView(room, auth));
-  } catch (error) {
-    console.error(error);
-    return fail("حدث خطأ في اللعبة، حاول مرة أخرى", 500);
-  }
 }
