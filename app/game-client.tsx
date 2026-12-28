@@ -1175,7 +1175,7 @@ export default function GameClient() {
       </div>
       <header className="home-nav">
         <Logo />
-        <a className="text-btn jamah-link" href="https://jamah-games.hakeem33.chatgpt.site/">العودة إلى جَمْعَه</a>
+        <a className="text-btn jamah-link" href="https://jamah-games.netlify.app/">العودة إلى جَمْعَه</a>
         <button className="text-btn" onClick={() => setScreen("how")}>
           <span>◌</span> كيف تلعب؟
         </button>
