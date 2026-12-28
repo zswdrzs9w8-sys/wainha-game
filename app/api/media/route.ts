@@ -1,47 +1,67 @@
 import { NextRequest } from "next/server";
 
-const missing = () => new Response(null, {
-  status: 404,
-  headers: { "cache-control": "public,max-age=120" },
-});
+type ImageInfo = { thumburl?: string; url?: string };
+type ImagePage = { index?: number; imageinfo?: ImageInfo[] };
 
-export async function GET(req: NextRequest) {
-  const query = (req.nextUrl.searchParams.get("q") || "").replace(/\.[a-z0-9]+$/i, "").trim().slice(0, 100);
-  if (!query) return missing();
-  try {
-    const api = new URL("https://commons.wikimedia.org/w/api.php");
-    api.searchParams.set("action", "query");
-    api.searchParams.set("generator", "search");
-    api.searchParams.set("gsrsearch", query);
-    api.searchParams.set("gsrnamespace", "6");
-    api.searchParams.set("gsrlimit", "15");
-    api.searchParams.set("prop", "imageinfo");
-    api.searchParams.set("iiprop", "url|mime");
-    api.searchParams.set("iiurlwidth", "1400");
-    api.searchParams.set("format", "json");
-    const found = await fetch(api, { headers: { "user-agent": "WainhaGame/1.0 (landmark image resolver)" } });
-    if (!found.ok) throw new Error(`commons search ${found.status}`);
-    const data = await found.json() as { query?: { pages?: Record<string, { imageinfo?: Array<{ thumburl?: string; url?: string; mime?: string }> }> } };
-    const candidates = Object.values(data.query?.pages || {})
-      .flatMap(page => page.imageinfo || [])
-      .filter(info => (info.mime || "").startsWith("image/") && !info.mime?.includes("svg"));
-    for (const item of candidates) {
-      const source = item.thumburl || item.url;
+const commons = "https://commons.wikimedia.org/w/api.php";
+const mediaHosts = new Set(["upload.wikimedia.org", "thumb.wikimedia.org"]);
+const headers = { "user-agent": "WainhaGame/2.1 (geography game image resolver)" };
+const imageTypes = /^image\/(?:jpeg|png|webp|gif|avif)(?:;|$)/i;
+
+async function findImages(params: Record<string, string>, signal: AbortSignal) {
+  const api = new URL(commons);
+  api.search = new URLSearchParams({
+    action: "query", prop: "imageinfo", iiprop: "url", iiurlwidth: "1280", format: "json", ...params,
+  }).toString();
+  const response = await fetch(api, { headers, signal });
+  if (!response.ok) return [];
+  const { query } = await response.json() as { query?: { pages?: Record<string, ImagePage> } };
+  return Object.values(query?.pages ?? {})
+    .sort((a, b) => (a.index ?? 0) - (b.index ?? 0))
+    .flatMap(({ imageinfo }) => imageinfo ?? []);
+}
+
+async function openImage(images: ImageInfo[], signal: AbortSignal) {
+  for (const image of images) {
+    for (const source of [image.thumburl, image.url]) {
       if (!source) continue;
       try {
-        const image = await fetch(source, {
-          redirect: "follow",
-          headers: { "user-agent": "WainhaGame/2.0 (geography game image resolver)" },
-        });
-        if (!image.ok || !image.body) continue;
-        const type = image.headers.get("content-type") || "";
-        if (!type.startsWith("image/")) continue;
-        return new Response(image.body, { headers: { "content-type": type, "cache-control": "public,max-age=604800,stale-while-revalidate=2592000" } });
-      } catch {}
+        const url = new URL(source);
+        if (url.protocol !== "https:" || !mediaHosts.has(url.hostname)) continue;
+        url.search = "";
+        if (/\.svg$/i.test(url.pathname)) continue;
+        const response = await fetch(url, { headers, signal, redirect: "error" });
+        const contentType = response.headers.get("content-type") ?? "";
+        if (response.ok && response.body && imageTypes.test(contentType)) {
+          return new Response(response.body, {
+            headers: { "content-type": contentType, "cache-control": "public,max-age=604800,stale-while-revalidate=2592000" },
+          });
+        }
+        await response.body?.cancel();
+      } catch {
+        if (signal.aborted) break;
+      }
     }
-    throw new Error("image not found");
-  } catch (error) {
-    console.error("landmark image error", error);
-    return missing();
+    if (signal.aborted) break;
   }
+}
+
+export async function GET(req: NextRequest) {
+  const input = req.nextUrl.searchParams.get("q")?.trim().slice(0, 100);
+  if (input) {
+    const signal = AbortSignal.timeout(10_000);
+    try {
+      if (/\.(?:jpe?g|png|webp|gif|svg)$/i.test(input)) {
+        const exact = await openImage(await findImages({ titles: `File:${input}` }, signal), signal);
+        if (exact) return exact;
+      }
+      const search = input.replace(/\.[a-z0-9]+$/i, "").replace(/\bWikimedia Commons\b/i, "").trim();
+      const matches = await findImages({ generator: "search", gsrsearch: search, gsrnamespace: "6", gsrlimit: "8" }, signal);
+      const found = await openImage(matches, signal);
+      if (found) return found;
+    } catch (error) {
+      console.error("Wainha image lookup failed", error instanceof Error ? error.name : "UnknownError");
+    }
+  }
+  return new Response(null, { status: 404, headers: { "cache-control": "public,max-age=120" } });
 }
