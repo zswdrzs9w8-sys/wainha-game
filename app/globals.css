@@ -3093,11 +3093,16 @@ input:focus-visible {
     background-size: auto 100vh;
     background-attachment: scroll;
   }
-  .home-nav .text-btn {
+  .home-nav button.text-btn {
     font-size: 0;
   }
-  .home-nav .text-btn span {
+  .home-nav button.text-btn span {
     font-size: 24px;
+  }
+  .home-nav .jamah-link {
+    min-height: 44px;
+    padding-inline: 6px;
+    white-space: nowrap;
   }
   .hero {
     width: calc(100% - 28px);
